@@ -155,6 +155,11 @@ func resolve(cluster *srapi.StarRocksCluster, group *srapi.StarRocksNodeGroup) (
 		template.EnvVars = append(envVars, corev1.EnvVar{Name: srapi.EnvIsFEObserver, Value: "true"})
 		comp.feSpec = template.ToFeSpec(image)
 		comp.spec = comp.feSpec
+		if !fe.HasPersistentMeta(comp.feSpec) {
+			return nil, fmt.Errorf("spec.template.storageVolumes must mount a persistent volume at %s: "+
+				"an observer that restarts without its metadata no longer belongs to the cluster",
+				pod.GetStorageDir(comp.feSpec))
+		}
 	} else {
 		comp.cnSpec = template.ToCnSpec(image)
 		comp.spec = comp.cnSpec

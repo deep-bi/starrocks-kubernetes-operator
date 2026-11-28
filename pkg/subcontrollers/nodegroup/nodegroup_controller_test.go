@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -53,6 +54,16 @@ func cluster() *srapi.StarRocksCluster {
 }
 
 func group(name string, role srapi.NodeGroupRole, replicas int32) *srapi.StarRocksNodeGroup {
+	g := newGroup(name, role, replicas)
+	if role == srapi.NodeGroupRoleFEObserver {
+		g.Spec.Template.StorageVolumes = []srapi.StorageVolume{
+			{Name: "fe-meta", StorageSize: "10Gi", MountPath: "/opt/starrocks/fe/meta"},
+		}
+	}
+	return g
+}
+
+func newGroup(name string, role srapi.NodeGroupRole, replicas int32) *srapi.StarRocksNodeGroup {
 	return &srapi.StarRocksNodeGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(name), Generation: 3},
 		Spec: srapi.StarRocksNodeGroupSpec{
@@ -367,6 +378,24 @@ func TestSyncObserverGroup(t *testing.T) {
 	for _, name := range []string{"readers-fe-service", "readers-fe-search"} {
 		require.NoError(t, c.Client.Get(context.Background(),
 			types.NamespacedName{Namespace: namespace, Name: name}, &corev1.Service{}), name)
+	}
+}
+
+func TestObserverGroupNeedsPersistentMetadata(t *testing.T) {
+	emptyDir := srapi.EmptyDir
+	for name, volumes := range map[string][]srapi.StorageVolume{
+		"no volume": nil,
+		"emptyDir":  {{Name: "fe-meta", StorageClassName: &emptyDir, MountPath: "/opt/starrocks/fe/meta"}},
+		"log only":  {{Name: "fe-log", StorageSize: "1Gi", MountPath: "/opt/starrocks/fe/log"}},
+	} {
+		g := newGroup("readers", srapi.NodeGroupRoleFEObserver, 1)
+		g.Spec.Template.StorageVolumes = volumes
+		c := newController(&fakeFE{}, append(configMaps(), cluster(), g, feEndpoints())...)
+		_, err := c.Sync(context.Background(), g)
+		require.NoError(t, err, name)
+		require.Equal(t, ReasonInvalidSpec, condition(g, srapi.NodeGroupClusterReady).Reason, name)
+		require.True(t, apierrors.IsNotFound(c.Client.Get(context.Background(),
+			types.NamespacedName{Namespace: namespace, Name: "readers-fe"}, &appsv1.StatefulSet{})), name)
 	}
 }
 

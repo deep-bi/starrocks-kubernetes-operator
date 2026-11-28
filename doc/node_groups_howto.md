@@ -48,12 +48,20 @@ spec:
   role: fe-observer
   template:
     replicas: 2
+    storageVolumes:           # required for observers: the FE metadata must be persistent
+      - name: fe-meta
+        storageSize: 10Gi
+        mountPath: /opt/starrocks/fe/meta
 ```
 
 `template` takes the fields of `starRocksCnSpec` or `starRocksFeSpec`, with `envVars` for environment variables.
 The group `spot` runs the StatefulSet `spot-cn` with the Services `spot-cn-service` and `spot-cn-search`; the group
 `readers` runs `readers-fe`, `readers-fe-service` and `readers-fe-search`. Observers are reached through their own
 Service. The FE Service of the cluster does not select them unless the cluster asks for it, see below.
+
+An observer group must mount a persistent volume (a PersistentVolumeClaim or a hostPath) at the FE metadata
+directory, `/opt/starrocks/fe/meta` by default. A group without one is not deployed and reports `InvalidSpec`: an
+observer that restarts without its metadata no longer belongs to the cluster. CN groups need no volume.
 
 ## One FE Service for the cluster and its observers
 
@@ -70,6 +78,9 @@ The operator then adds the label `app.starrocks.io/fe-service: <cluster>` to the
 the FE pod template, so **the FE does one rolling restart**. When every FE pod carries the label, the Service moves
 to it and starts to select the observers too. Observers always carry the label and are not restarted. The Services
 of the groups stay as they are.
+
+The annotation is ignored, with the warning event `FeServiceNotShared`, when the FE of the cluster does not keep its
+metadata on a persistent volume: restarting such an FE would lose the metadata.
 
 Removing the annotation moves the Service back at once and rolls the FE once more to remove the label.
 

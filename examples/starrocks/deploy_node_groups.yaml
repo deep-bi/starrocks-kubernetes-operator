@@ -33,6 +33,11 @@ spec:
   role: fe-observer
   template:
     replicas: 2
+    # required for observers: the FE metadata must be on a persistent volume
+    storageVolumes:
+      - name: fe-meta
+        storageSize: 10Gi
+        mountPath: /opt/starrocks/fe/meta
     requests:
       cpu: 2
       memory: 4Gi

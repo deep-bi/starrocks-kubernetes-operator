@@ -17,6 +17,8 @@ limitations under the License.
 package fe
 
 import (
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -37,10 +39,40 @@ const (
 // buildPodTemplate construct the podTemplate for deploy fe.
 func (fc *FeController) buildPodTemplate(src *srapi.StarRocksCluster, config map[string]interface{}) (*corev1.PodTemplateSpec, error) {
 	template, err := BuildPodTemplate(src.Name, src.Namespace, src.Name, src.Spec.StarRocksFeSpec, config)
-	if err == nil && srapi.FEServiceIncludesObservers(src) {
+	if err == nil && SharesServiceWithObservers(src) {
 		template.Labels[srapi.FEServiceLabelKey] = src.Name
 	}
 	return template, err
+}
+
+// HasPersistentMeta reports whether the FE metadata directory is on a volume that outlives the pod: a
+// PersistentVolumeClaim or a hostPath. An FE that restarts on an emptyDir comes back with no metadata: a
+// follower starts a new, empty cluster and an observer no longer belongs to the cluster it was added to.
+func HasPersistentMeta(feSpec *srapi.StarRocksFeSpec) bool {
+	metaDir := pod.GetStorageDir(feSpec)
+	for i := range feSpec.StorageVolumes {
+		volume := &feSpec.StorageVolumes[i]
+		mountPath := strings.TrimSuffix(volume.MountPath, "/")
+		if metaDir != mountPath && !strings.HasPrefix(metaDir, mountPath+"/") {
+			continue
+		}
+		if volume.CSI != nil {
+			return false
+		}
+		if volume.StorageClassName != nil && (*volume.StorageClassName == srapi.EmptyDir || *volume.StorageClassName == srapi.CSI) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// SharesServiceWithObservers reports whether the FE service of the cluster selects the observers of its node
+// groups: the cluster asked for it, and its FE metadata is persistent. Sharing the service relabels the FE
+// pods, which restarts them, and that must never happen to an FE that would lose its metadata.
+func SharesServiceWithObservers(src *srapi.StarRocksCluster) bool {
+	return srapi.FEServiceIncludesObservers(src) && src.Spec.StarRocksFeSpec != nil &&
+		HasPersistentMeta(src.Spec.StarRocksFeSpec)
 }
 
 // BuildPodTemplate constructs the pod template of FE pods.

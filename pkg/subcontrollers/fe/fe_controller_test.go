@@ -278,6 +278,18 @@ func TestFEServiceIncludesObservers(t *testing.T) {
 			}},
 		}},
 	}
+
+	// without persistent FE metadata the annotation is ignored: the FE is not relabeled, so not restarted
+	bare := src.DeepCopy()
+	bareClient := fake.NewFakeClient(srapi.Scheme, bare)
+	require.NoError(t, fe.New(bareClient, fake.GetEventRecorderFor(nil)).SyncCluster(context.Background(), bare))
+	var bareSts appsv1.StatefulSet
+	require.NoError(t, bareClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sr-fe"}, &bareSts))
+	require.NotContains(t, bareSts.Spec.Template.Labels, srapi.FEServiceLabelKey)
+
+	src.Spec.StarRocksFeSpec.StorageVolumes = []srapi.StorageVolume{
+		{Name: "fe-meta", StorageSize: "10Gi", MountPath: "/opt/starrocks/fe/meta"},
+	}
 	own := map[string]string{srapi.OwnerReference: "sr-fe", srapi.ComponentLabelKey: srapi.DEFAULT_FE}
 	shared := map[string]string{srapi.FEServiceLabelKey: "sr", srapi.ComponentLabelKey: srapi.DEFAULT_FE}
 	fePod := func(name string, labeled bool) *corev1.Pod {

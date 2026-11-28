@@ -207,6 +207,12 @@ func (fc *FeController) selectObservers(ctx context.Context, src *srapi.StarRock
 	if !srapi.FEServiceIncludesObservers(src) {
 		return nil
 	}
+	if !SharesServiceWithObservers(src) {
+		fc.Recorder.Event(src, corev1.EventTypeWarning, "FeServiceNotShared", fmt.Sprintf(
+			"annotation %s is ignored: the FE metadata is not on a persistent volume, and restarting the FE would lose it",
+			srapi.FEServiceIncludesObserversAnnotation))
+		return nil
+	}
 	labeled, err := fc.fePodsCarryServiceLabel(ctx, src, stsName)
 	if err != nil || !labeled {
 		return err
