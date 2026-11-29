@@ -1,8 +1,7 @@
 # Demo: StarRocks node groups on kind
 
 A walk-through for a demo on a laptop: a kind cluster, the operator built from this branch, one StarRocks cluster,
-one CN node group and one FE observer node group. For the reference of the feature see
-[node_groups_howto.md](./node_groups_howto.md).
+one CN node group and one FE observer node group.
 
 You need `docker`, `kind`, `kubectl`, and about 8 GB of free memory. Run every command from the root of this
 repository.
