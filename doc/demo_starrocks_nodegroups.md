@@ -69,7 +69,8 @@ It uses your current kubeconfig context and watches all namespaces. Leave it run
 
 ## 3. Install a StarRocks cluster
 
-One FE, one BE and one CN, with the FE metadata on a persistent volume.
+One FE and one CN, with the FE metadata on a persistent volume. There is no BE: node groups only run CN and FE
+observers, and the demo creates no tables.
 
 ```bash
 kubectl create namespace demo
@@ -89,15 +90,6 @@ spec:
       - name: fe-meta
         storageSize: 5Gi
         mountPath: /opt/starrocks/fe/meta
-  starRocksBeSpec:
-    image: starrocks/be-ubuntu:4.1-latest
-    replicas: 1
-    requests: {cpu: 200m, memory: 1Gi}
-    limits: {cpu: "2", memory: 4Gi}
-    storageVolumes:
-      - name: be-data
-        storageSize: 5Gi
-        mountPath: /opt/starrocks/be/storage
   starRocksCnSpec:
     image: starrocks/cn-ubuntu:4.1-latest
     replicas: 1
@@ -113,7 +105,7 @@ kubectl -n demo get starrockscluster sr -w     # Ctrl-C when PHASE is running
 kubectl -n demo get pods
 ```
 
-Expected pods: `sr-fe-0`, `sr-be-0`, `sr-cn-0`.
+Expected pods: `sr-fe-0`, `sr-cn-0`.
 
 ## 4. Install the node groups
 
