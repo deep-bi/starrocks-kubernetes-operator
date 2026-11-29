@@ -279,13 +279,29 @@ func TestFEServiceIncludesObservers(t *testing.T) {
 		}},
 	}
 
-	// without persistent FE metadata the annotation is ignored: the FE is not relabeled, so not restarted
+	// a new cluster carries the label from the start, annotation or not, persistent or not
+	fresh := src.DeepCopy()
+	fresh.Annotations = nil
+	freshClient := fake.NewFakeClient(srapi.Scheme, fresh)
+	require.NoError(t, fe.New(freshClient, fake.GetEventRecorderFor(nil)).SyncCluster(context.Background(), fresh))
+	var freshSts appsv1.StatefulSet
+	require.NoError(t, freshClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sr-fe"}, &freshSts))
+	require.Equal(t, "sr", freshSts.Spec.Template.Labels[srapi.FEServiceLabelKey])
+
+	// FE pods that run without the label and without persistent metadata are never relabeled, so never
+	// restarted: the annotation is ignored
 	bare := src.DeepCopy()
-	bareClient := fake.NewFakeClient(srapi.Scheme, bare)
-	require.NoError(t, fe.New(bareClient, fake.GetEventRecorderFor(nil)).SyncCluster(context.Background(), bare))
-	var bareSts appsv1.StatefulSet
-	require.NoError(t, bareClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sr-fe"}, &bareSts))
-	require.NotContains(t, bareSts.Spec.Template.Labels, srapi.FEServiceLabelKey)
+	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sr-fe-0", Namespace: "default", Labels: map[string]string{
+		srapi.OwnerReference: "sr-fe", srapi.ComponentLabelKey: srapi.DEFAULT_FE,
+	}}}
+	bareClient := fake.NewFakeClient(srapi.Scheme, bare, oldPod)
+	bareController := fe.New(bareClient, fake.GetEventRecorderFor(nil))
+	for range 2 { // once without a StatefulSet, once with the one it created
+		require.NoError(t, bareController.SyncCluster(context.Background(), bare))
+		var bareSts appsv1.StatefulSet
+		require.NoError(t, bareClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sr-fe"}, &bareSts))
+		require.NotContains(t, bareSts.Spec.Template.Labels, srapi.FEServiceLabelKey)
+	}
 
 	src.Spec.StarRocksFeSpec.StorageVolumes = []srapi.StorageVolume{
 		{Name: "fe-meta", StorageSize: "10Gi", MountPath: "/opt/starrocks/fe/meta"},
@@ -332,6 +348,9 @@ func TestFEServiceIncludesObservers(t *testing.T) {
 	src.Annotations = nil
 	require.NoError(t, fc.SyncCluster(context.Background(), src))
 	require.Equal(t, own, selector(k8sClient))
+	// the label stays: taking it away would restart the FE for nothing
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sr-fe"}, &sts))
+	require.Equal(t, "sr", sts.Spec.Template.Labels[srapi.FEServiceLabelKey])
 }
 
 func TestCheckFEFullyRolledOut(t *testing.T) {

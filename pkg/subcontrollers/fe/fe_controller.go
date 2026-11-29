@@ -109,7 +109,7 @@ func (fc *FeController) SyncCluster(ctx context.Context, src *srapi.StarRocksClu
 		},
 	}, defaultLabels)
 
-	podTemplateSpec, err := fc.buildPodTemplate(src, feConfig)
+	podTemplateSpec, err := fc.buildPodTemplate(ctx, src, feConfig)
 	if err != nil {
 		logger.Error(err, "build pod template failed")
 		return err
@@ -202,46 +202,45 @@ func (fc *FeController) applyExternalService(ctx context.Context, src *srapi.Sta
 
 // selectObservers moves the selector of the FE service to the label the cluster shares with the observers of
 // its node groups, when the cluster asks for it. The service moves only when every FE pod carries the label:
-// until then the pods that have not been replaced yet would drop out of the service.
+// until then the pods that do not carry it would drop out of the service.
 func (fc *FeController) selectObservers(ctx context.Context, src *srapi.StarRocksCluster, stsName string, svc *corev1.Service) error {
 	if !srapi.FEServiceIncludesObservers(src) {
 		return nil
 	}
-	if !SharesServiceWithObservers(src) {
-		fc.Recorder.Event(src, corev1.EventTypeWarning, "FeServiceNotShared", fmt.Sprintf(
-			"annotation %s is ignored: the FE metadata is not on a persistent volume, and restarting the FE would lose it",
-			srapi.FEServiceIncludesObserversAnnotation))
-		return nil
-	}
-	labeled, err := fc.fePodsCarryServiceLabel(ctx, src, stsName)
-	if err != nil || !labeled {
+	total, labeled, err := fc.countFEPods(ctx, src, stsName)
+	if err != nil {
 		return err
 	}
-	svc.Spec.Selector = map[string]string{
-		srapi.ComponentLabelKey: srapi.DEFAULT_FE,
-		srapi.FEServiceLabelKey: src.Name,
+	if total > 0 && labeled == total {
+		svc.Spec.Selector = map[string]string{
+			srapi.ComponentLabelKey: srapi.DEFAULT_FE,
+			srapi.FEServiceLabelKey: src.Name,
+		}
+	} else if labeled < total && !MayRelabelFE(src) {
+		fc.Recorder.Event(src, corev1.EventTypeWarning, "FeServiceNotShared", fmt.Sprintf(
+			"annotation %s is ignored: the FE pods must be restarted to share the service, "+
+				"and the FE metadata is not on a persistent volume", srapi.FEServiceIncludesObserversAnnotation))
 	}
 	return nil
 }
 
-// fePodsCarryServiceLabel reports whether the cluster has FE pods and all of them carry FEServiceLabelKey.
-func (fc *FeController) fePodsCarryServiceLabel(ctx context.Context, src *srapi.StarRocksCluster, stsName string) (bool, error) {
+// countFEPods returns the number of FE pods of the cluster and how many of them carry FEServiceLabelKey.
+func (fc *FeController) countFEPods(ctx context.Context, src *srapi.StarRocksCluster, stsName string) (total, labeled int, err error) {
 	var podList corev1.PodList
-	if err := fc.Client.List(ctx, &podList, client.InNamespace(src.Namespace),
+	if err = fc.Client.List(ctx, &podList, client.InNamespace(src.Namespace),
 		client.MatchingLabels(load.Selector(src.Name, src.Spec.StarRocksFeSpec))); err != nil {
-		return false, err
+		return 0, 0, err
 	}
-	found := false
 	for i := range podList.Items {
 		if _, ok := podOrdinal(stsName, podList.Items[i].Name); !ok {
 			continue
 		}
-		if podList.Items[i].Labels[srapi.FEServiceLabelKey] != src.Name {
-			return false, nil
+		total++
+		if podList.Items[i].Labels[srapi.FEServiceLabelKey] == src.Name {
+			labeled++
 		}
-		found = true
 	}
-	return found, nil
+	return total, labeled, nil
 }
 
 // UpdateClusterStatus update the all resource status about fe.

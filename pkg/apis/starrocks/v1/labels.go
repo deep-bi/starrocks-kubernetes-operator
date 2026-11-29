@@ -28,14 +28,15 @@ const (
 	ComponentResourceHash string = "app.starrocks.components/hash"
 
 	// FEServiceLabelKey is the label the FE service of a cluster selects on once the cluster has opted in with
-	// FEServiceIncludesObserversAnnotation. Its value is the name of the cluster. The FE pods of the cluster
-	// carry it only after the opt-in; the observers of its node groups always carry it.
+	// FEServiceIncludesObserversAnnotation. Its value is the name of the cluster. The observers of node groups
+	// always carry it. The FE pods of a cluster carry it from the creation of the cluster; a cluster created
+	// before the label existed gets it when it opts in.
 	FEServiceLabelKey string = "app.starrocks.io/fe-service"
 )
 
 // FEServiceIncludesObserversAnnotation is set to "true" on a StarRocksCluster to make its FE service select
-// the FE observers of its node groups as well. Setting or removing it changes the FE pod template, so the FE
-// rolls once.
+// the FE observers of its node groups as well. On a cluster whose FE pods do not carry FEServiceLabelKey yet,
+// setting it changes the FE pod template, so the FE rolls once.
 const FEServiceIncludesObserversAnnotation = "starrocks.com/fe-service-includes-observers"
 
 // FEServiceIncludesObservers reports whether the cluster has opted in.

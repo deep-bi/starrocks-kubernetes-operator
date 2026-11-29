@@ -228,16 +228,26 @@ srsql -e 'SHOW COMPUTE NODES\G' | grep -E 'IP|Alive'
 
 ## 9. One FE Service for the cluster and its observers (optional)
 
-This makes the FE of the cluster do one rolling restart.
+The FE pods of a cluster created by this operator already carry the label the observers carry,
+`app.starrocks.io/fe-service: <cluster>`, so nothing restarts:
 
 ```bash
+kubectl -n demo get pods -L app.starrocks.io/fe-service
 kubectl -n demo annotate starrockscluster sr starrocks.com/fe-service-includes-observers=true
-kubectl -n demo get pods -w                    # Ctrl-C when sr-fe-0 is back and 1/1
+kubectl -n demo get svc sr-fe-service -o jsonpath='{.spec.selector}{"\n"}'
 kubectl -n demo get endpointslices -l kubernetes.io/service-name=sr-fe-service \
   -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\n"}{end}'
 ```
 
-`sr-fe-service` now reaches both `sr-fe-0` and `readers-fe-0`.
+`sr-fe-service` now reaches both `sr-fe-0` and `readers-fe-0`. Remove the annotation to move it back:
+
+```bash
+kubectl -n demo annotate starrockscluster sr starrocks.com/fe-service-includes-observers-
+```
+
+A cluster that was created by an earlier version of the operator has FE pods without the label. There the annotation
+adds the label, which restarts the FE once, and it is ignored (warning event `FeServiceNotShared`) when the FE
+metadata is not on a persistent volume.
 
 ## 10. What is refused
 

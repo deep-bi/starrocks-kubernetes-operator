@@ -17,14 +17,19 @@ limitations under the License.
 package fe
 
 import (
+	"context"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	srapi "github.com/StarRocks/starrocks-kubernetes-operator/pkg/apis/starrocks/v1"
 	rutils "github.com/StarRocks/starrocks-kubernetes-operator/pkg/common/resource_utils"
 	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils"
+	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils/load"
 	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils/templates/pod"
 	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils/templates/service"
 )
@@ -37,12 +42,44 @@ const (
 )
 
 // buildPodTemplate construct the podTemplate for deploy fe.
-func (fc *FeController) buildPodTemplate(src *srapi.StarRocksCluster, config map[string]interface{}) (*corev1.PodTemplateSpec, error) {
+func (fc *FeController) buildPodTemplate(ctx context.Context, src *srapi.StarRocksCluster,
+	config map[string]interface{}) (*corev1.PodTemplateSpec, error) {
 	template, err := BuildPodTemplate(src.Name, src.Namespace, src.Name, src.Spec.StarRocksFeSpec, config)
-	if err == nil && SharesServiceWithObservers(src) {
+	if err != nil {
+		return nil, err
+	}
+	labeled, err := fc.carriesServiceLabel(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	if labeled {
 		template.Labels[srapi.FEServiceLabelKey] = src.Name
 	}
-	return template, err
+	return template, nil
+}
+
+// carriesServiceLabel decides whether the FE pods carry FEServiceLabelKey, the label the FE service selects on
+// when it also selects the observers of node groups.
+//   - A cluster that is being created gets the label from the start: it costs nothing.
+//   - A cluster that has the label keeps it.
+//   - A cluster that was created without it gets it only when it asks for the shared service, because adding
+//     a label restarts the FE, and only when its FE metadata survives that restart.
+func (fc *FeController) carriesServiceLabel(ctx context.Context, src *srapi.StarRocksCluster) (bool, error) {
+	stsName := load.Name(src.Name, src.Spec.StarRocksFeSpec)
+	var sts appsv1.StatefulSet
+	err := fc.Client.Get(ctx, types.NamespacedName{Namespace: src.Namespace, Name: stsName}, &sts)
+	if err == nil {
+		return sts.Spec.Template.Labels[srapi.FEServiceLabelKey] == src.Name || MayRelabelFE(src), nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	// There is no StatefulSet, but its pods may have outlived it, e.g. after a delete with --cascade=orphan.
+	total, labeled, err := fc.countFEPods(ctx, src, stsName)
+	if err != nil {
+		return false, err
+	}
+	return labeled == total || MayRelabelFE(src), nil
 }
 
 // HasPersistentMeta reports whether the FE metadata directory is on a volume that outlives the pod: a
@@ -67,10 +104,10 @@ func HasPersistentMeta(feSpec *srapi.StarRocksFeSpec) bool {
 	return false
 }
 
-// SharesServiceWithObservers reports whether the FE service of the cluster selects the observers of its node
-// groups: the cluster asked for it, and its FE metadata is persistent. Sharing the service relabels the FE
-// pods, which restarts them, and that must never happen to an FE that would lose its metadata.
-func SharesServiceWithObservers(src *srapi.StarRocksCluster) bool {
+// MayRelabelFE reports whether the operator may add FEServiceLabelKey to FE pods that run without it: the
+// cluster asked for the shared service, and its FE metadata is persistent. Adding the label restarts the FE,
+// and that must never happen to an FE that would lose its metadata.
+func MayRelabelFE(src *srapi.StarRocksCluster) bool {
 	return srapi.FEServiceIncludesObservers(src) && src.Spec.StarRocksFeSpec != nil &&
 		HasPersistentMeta(src.Spec.StarRocksFeSpec)
 }
