@@ -37,6 +37,17 @@ spec:
     - jsonPath: .status.phase
       name: phase
       type: string
+    - jsonPath: .status.conditions[?(@.type=="UpToDate")].reason
+      name: upgrade
+      type: string
+    - jsonPath: .status.image
+      name: image
+      priority: 1
+      type: string
+    - jsonPath: .status.targetImage
+      name: target
+      priority: 1
+      type: string
     name: v1
     schema:
       openAPIV3Schema:
@@ -4576,7 +4587,7 @@ spec:
             properties:
               conditions:
                 description: 'Conditions describe the state of the group: ClusterReady,
-                  Available, Registered and Ready.'
+                  Available, Registered, UpToDate and Ready.'
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -4636,7 +4647,8 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               image:
-                description: Image is the image the pods run, resolved from the cluster.
+                description: 'Image is the image the StatefulSet of the group is set
+                  to: what its pods run, or are being moved to.'
                 type: string
               observedGeneration:
                 description: ObservedGeneration is the generation of the spec this
@@ -4663,6 +4675,11 @@ spec:
               selector:
                 description: Selector selects the pods of the group. It is read by
                   the scale subresource.
+                type: string
+              targetImage:
+                description: |-
+                  TargetImage is the image the cluster asks for: its tag on the repository of the group. It differs from
+                  Image while the group waits for the cluster to finish its own upgrade.
                 type: string
               updatedReplicas:
                 description: UpdatedReplicas is the number of pods that run the current

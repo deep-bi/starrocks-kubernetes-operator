@@ -51,7 +51,12 @@ const (
 	// NodeGroupRegistered is true when the FE lists every pod the spec asks for as alive, and no other pod
 	// of the group.
 	NodeGroupRegistered = "Registered"
-	// NodeGroupReady is true when the three conditions above are true and every pod runs the current spec.
+	// NodeGroupUpToDate is true when every pod of the group runs the image of the cluster and the current
+	// spec. Its reason tells where an upgrade stands: WaitingForCluster while the cluster rolls out its new
+	// image and the group stays on the old one, Upgrading while the group replaces its own pods, UpToDate.
+	NodeGroupUpToDate = "UpToDate"
+	// NodeGroupReady is true when ClusterReady, Available and Registered are true and every pod runs the
+	// current spec. A group that waits for its cluster before an upgrade is still ready: it serves.
 	NodeGroupReady = "Ready"
 )
 
@@ -115,9 +120,14 @@ type StarRocksNodeGroupStatus struct {
 	// +optional
 	Phase ComponentPhase `json:"phase,omitempty"`
 
-	// Image is the image the pods run, resolved from the cluster.
+	// Image is the image the StatefulSet of the group is set to: what its pods run, or are being moved to.
 	// +optional
 	Image string `json:"image,omitempty"`
+
+	// TargetImage is the image the cluster asks for: its tag on the repository of the group. It differs from
+	// Image while the group waits for the cluster to finish its own upgrade.
+	// +optional
+	TargetImage string `json:"targetImage,omitempty"`
 
 	// Replicas is the number of pods of the group that exist.
 	// +optional
@@ -139,7 +149,7 @@ type StarRocksNodeGroupStatus struct {
 	// +optional
 	Selector string `json:"selector,omitempty"`
 
-	// Conditions describe the state of the group: ClusterReady, Available, Registered and Ready.
+	// Conditions describe the state of the group: ClusterReady, Available, Registered, UpToDate and Ready.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -160,6 +170,9 @@ type StarRocksNodeGroupStatus struct {
 // +kubebuilder:printcolumn:name="ready",type=integer,JSONPath=`.status.readyReplicas`
 // +kubebuilder:printcolumn:name="registered",type=integer,JSONPath=`.status.registeredReplicas`
 // +kubebuilder:printcolumn:name="phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="upgrade",type=string,JSONPath=`.status.conditions[?(@.type=="UpToDate")].reason`
+// +kubebuilder:printcolumn:name="image",type=string,JSONPath=`.status.image`,priority=1
+// +kubebuilder:printcolumn:name="target",type=string,JSONPath=`.status.targetImage`,priority=1
 // +kubebuilder:storageversion
 // +k8s:openapi-gen=true
 // +genclient

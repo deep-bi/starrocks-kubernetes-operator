@@ -154,12 +154,13 @@ kubectl -n demo get nodegroups
 After a minute or two:
 
 ```
-NAME      CLUSTER   ROLE          DESIRED   READY   REGISTERED   PHASE
-readers   sr        fe-observer   1         1       1            running
-spot      sr        cn            2         2       2            running
+NAME      CLUSTER   ROLE          DESIRED   READY   REGISTERED   PHASE     UPGRADE
+readers   sr        fe-observer   1         1       1            running   UpToDate
+spot      sr        cn            2         2       2            running   UpToDate
 ```
 
-`READY` is what Kubernetes sees, `REGISTERED` is what the FE sees.
+`READY` is what Kubernetes sees, `REGISTERED` is what the FE sees. `UPGRADE` tells whether the group runs the image
+of its cluster; `-o wide` adds the image it runs and the image the cluster asks for.
 
 ```bash
 kubectl -n demo get pods
@@ -249,7 +250,57 @@ A cluster that was created by an earlier version of the operator has FE pods wit
 adds the label, which restarts the FE once, and it is ignored (warning event `FeServiceNotShared`) when the FE
 metadata is not on a persistent volume.
 
-## 10. What is refused
+## 10. Upgrade
+
+A node group has no image tag of its own. You upgrade by changing the image of the StarRocksCluster, and nothing
+else: the cluster upgrades first, its node groups after it.
+
+The demo needs a second image tag. Give the images you already run another name and load it into kind:
+
+```bash
+for c in fe cn; do
+  docker pull starrocks/$c-ubuntu:4.1-latest
+  docker tag starrocks/$c-ubuntu:4.1-latest starrocks/$c-ubuntu:4.1-demo
+  kind load docker-image starrocks/$c-ubuntu:4.1-demo --name sr-nodegroups-demo
+done
+```
+
+Watch the groups in a second terminal:
+
+```bash
+kubectl -n demo get nodegroups -o wide -w
+```
+
+Change the image of the cluster:
+
+```bash
+kubectl -n demo patch starrockscluster sr --type=merge -p '{"spec":{
+  "starRocksFeSpec":{"image":"starrocks/fe-ubuntu:4.1-demo"},
+  "starRocksCnSpec":{"image":"starrocks/cn-ubuntu:4.1-demo"}}}'
+```
+
+What you see, in this order:
+
+1. `UPGRADE` of both groups turns to `WaitingForCluster`. `IMAGE` is still the old image, `TARGET` the new one. The
+   groups keep serving, and `kubectl scale` still works on them.
+2. The cluster rolls: `sr-fe-0` first, then `sr-cn-0`.
+3. When every pod of the cluster runs the new image and is ready, `UPGRADE` turns to `Upgrading` and `IMAGE` to the new
+   image. Each group replaces its pods one at a time.
+4. `UPGRADE` turns to `UpToDate`.
+
+The reason a group waits, and each step, are also in its conditions and events:
+
+```bash
+kubectl -n demo get nodegroups spot \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+kubectl -n demo get events --field-selector involvedObject.kind=StarRocksNodeGroup --sort-by=.lastTimestamp
+```
+
+The events are `UpgradeWaiting`, `UpgradeStarted` and `UpgradeCompleted`. If the new image does not start on the
+cluster, the groups stay on `WaitingForCluster` and on the old image; set the image of the cluster back and they return
+to `UpToDate` without a restart.
+
+## 11. What is refused
 
 An observer group without a persistent volume is not deployed:
 
@@ -277,7 +328,7 @@ The role of a group cannot be changed:
 kubectl -n demo patch nodegroups spot --type=merge -p '{"spec":{"role":"fe-observer"}}'
 ```
 
-## 11. Delete a group
+## 12. Delete a group
 
 ```bash
 kubectl -n demo delete nodegroups readers
@@ -292,7 +343,7 @@ StatefulSet:
 kubectl -n demo get pvc
 ```
 
-## 12. Clean up
+## 13. Clean up
 
 ```bash
 kind delete cluster --name sr-nodegroups-demo

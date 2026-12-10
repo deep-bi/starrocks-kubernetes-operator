@@ -37,6 +37,17 @@ spec:
     - jsonPath: .status.phase
       name: phase
       type: string
+    - jsonPath: .status.conditions[?(@.type=="UpToDate")].reason
+      name: upgrade
+      type: string
+    - jsonPath: .status.image
+      name: image
+      priority: 1
+      type: string
+    - jsonPath: .status.targetImage
+      name: target
+      priority: 1
+      type: string
     name: v1
     schema:
       openAPIV3Schema:
@@ -2219,6 +2230,8 @@ spec:
                 format: int32
                 type: integer
               selector:
+                type: string
+              targetImage:
                 type: string
               updatedReplicas:
                 format: int32

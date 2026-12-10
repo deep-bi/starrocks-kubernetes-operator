@@ -215,7 +215,7 @@ func (c *Controller) Sync(ctx context.Context, group *srapi.StarRocksNodeGroup) 
 	if apierrors.IsNotFound(err) {
 		setCondition(group, srapi.NodeGroupClusterReady, false, ReasonClusterNotFound,
 			fmt.Sprintf("StarRocksCluster %s not found in namespace %s", group.Spec.StarRocksCluster, group.Namespace))
-		return 0, c.observe(ctx, group, nil, nil, nil)
+		return 0, c.observe(ctx, group, nil, nil, nil, nil)
 	} else if err != nil {
 		return 0, err
 	}
@@ -224,27 +224,34 @@ func (c *Controller) Sync(ctx context.Context, group *srapi.StarRocksNodeGroup) 
 	if err != nil {
 		c.Recorder.Event(group, corev1.EventTypeWarning, ReasonInvalidSpec, err.Error())
 		setCondition(group, srapi.NodeGroupClusterReady, false, ReasonInvalidSpec, err.Error())
-		return 0, c.observe(ctx, group, nil, nil, nil)
+		return 0, c.observe(ctx, group, nil, nil, nil, nil)
 	}
-	group.Status.Image = comp.image
 
 	feConfig, err := fe.GetFEConfig(ctx, c.Client, cluster.Spec.StarRocksFeSpec, cluster.Namespace)
 	if err != nil {
 		return 0, err
 	}
 
-	requeue := time.Duration(0)
-	reason, message := clusterGate(ctx, c.Client, cluster, feConfig)
-	if reason == ReasonFeReady && c.upgradeWaitsForFE(ctx, cluster, comp) {
-		reason, message = ReasonFeNotReady, "the FE of the cluster has not finished rolling out its new image"
+	// The cluster upgrades first. Until it is done the group is synced with the image it runs.
+	upgrade, err := c.planUpgrade(ctx, cluster, group, comp)
+	if err != nil {
+		return 0, err
 	}
+
+	requeue := time.Duration(0)
+	if upgrade.waitingFor != "" {
+		logger.Info("the node group waits for its cluster before it changes its image",
+			"running", upgrade.running, "target", upgrade.target, "reason", upgrade.waitingFor)
+		requeue = RequeueInterval
+	}
+	reason, message := clusterGate(ctx, c.Client, cluster, feConfig)
 	switch reason {
 	case ReasonFeReady:
 		setCondition(group, srapi.NodeGroupClusterReady, true, ReasonFeReady, "")
 		if err = c.syncComponent(ctx, cluster, group, comp); err != nil {
 			logger.Error(err, "sync node group failed")
 			c.Recorder.Event(group, corev1.EventTypeWarning, ReasonSyncFailed, err.Error())
-			if observeErr := c.observe(ctx, group, cluster, comp, feConfig); observeErr != nil {
+			if observeErr := c.observe(ctx, group, cluster, comp, feConfig, nil); observeErr != nil {
 				logger.Error(observeErr, "observe node group failed")
 			}
 			setCondition(group, srapi.NodeGroupReady, false, ReasonSyncFailed, err.Error())
@@ -254,10 +261,14 @@ func (c *Controller) Sync(ctx context.Context, group *srapi.StarRocksNodeGroup) 
 	default:
 		logger.Info("the cluster is not ready, the node group changes nothing", "reason", reason, "message", message)
 		setCondition(group, srapi.NodeGroupClusterReady, false, reason, message)
+		// nothing was applied, so the image did not move either
+		if upgrade.waitingFor == "" && upgrade.running != "" && upgrade.running != upgrade.target {
+			upgrade.waitingFor = message
+		}
 		requeue = RequeueInterval
 	}
 
-	if err = c.observe(ctx, group, cluster, comp, feConfig); err != nil {
+	if err = c.observe(ctx, group, cluster, comp, feConfig, upgrade); err != nil {
 		return 0, err
 	}
 	if requeue == 0 && !meta.IsStatusConditionTrue(group.Status.Conditions, srapi.NodeGroupRegistered) {
@@ -284,33 +295,6 @@ func clusterGate(ctx context.Context, k8sClient client.Client, cluster *srapi.St
 		return ReasonFeNotReady, "the FE of the cluster is not ready"
 	}
 	return ReasonFeReady, ""
-}
-
-// upgradeWaitsForFE reports whether the group is about to change its image while the FE of the cluster has
-// not finished changing its own. The FE goes first, as it does for the BE and CN of the cluster.
-//
-// A change of the cluster reaches this controller and the cluster controller at the same time, so the FE
-// StatefulSet can still describe the old image, fully rolled out. Its image is therefore compared with the
-// spec of the cluster before its status is trusted.
-func (c *Controller) upgradeWaitsForFE(ctx context.Context, cluster *srapi.StarRocksCluster, comp *component) bool {
-	var sts appsv1.StatefulSet
-	key := types.NamespacedName{Namespace: comp.object.Namespace, Name: comp.statefulSetName()}
-	if err := c.Client.Get(ctx, key, &sts); err != nil || len(sts.Spec.Template.Spec.Containers) == 0 {
-		return false
-	}
-	if sts.Spec.Template.Spec.Containers[0].Image == comp.image {
-		return false
-	}
-
-	var feSts appsv1.StatefulSet
-	key = types.NamespacedName{Namespace: cluster.Namespace, Name: load.Name(cluster.Name, cluster.Spec.StarRocksFeSpec)}
-	if err := c.Client.Get(ctx, key, &feSts); err != nil || len(feSts.Spec.Template.Spec.Containers) == 0 {
-		return true
-	}
-	if feSts.Spec.Template.Spec.Containers[0].Image != cluster.Spec.StarRocksFeSpec.Image {
-		return true
-	}
-	return !fe.CheckFEFullyRolledOut(ctx, c.Client, cluster.Namespace, cluster.Name)
 }
 
 func (c *Controller) syncComponent(ctx context.Context, cluster *srapi.StarRocksCluster,
@@ -415,10 +399,11 @@ func (c *Controller) listPods(ctx context.Context, group *srapi.StarRocksNodeGro
 
 // observe writes the status of the group. cluster, comp and feConfig are nil when the cluster is missing or
 // the spec is invalid: the pods are still reported then, the FE is not asked.
+// upgrade is what Sync decided about the image; it is nil when nothing was decided.
 //
 //nolint:gocyclo
 func (c *Controller) observe(ctx context.Context, group *srapi.StarRocksNodeGroup, cluster *srapi.StarRocksCluster,
-	comp *component, feConfig map[string]interface{}) error {
+	comp *component, feConfig map[string]interface{}, upgrade *upgradeState) error {
 	logger := logr.FromContextOrDiscard(ctx)
 	status := &group.Status
 	desired := desiredReplicas(group)
@@ -509,6 +494,13 @@ func (c *Controller) observe(ctx context.Context, group *srapi.StarRocksNodeGrou
 		}
 	}
 
+	if upgrade != nil {
+		c.reportUpgrade(group, upgrade, pods.Items, rolledOut)
+	} else if gate := meta.FindStatusCondition(status.Conditions, srapi.NodeGroupClusterReady); gate != nil &&
+		gate.Status != metav1.ConditionTrue {
+		// the cluster is missing or the spec is invalid: there is no image to compare with
+		setCondition(group, srapi.NodeGroupUpToDate, false, gate.Reason, gate.Message)
+	}
 	summarize(group, rolledOut)
 	return nil
 }

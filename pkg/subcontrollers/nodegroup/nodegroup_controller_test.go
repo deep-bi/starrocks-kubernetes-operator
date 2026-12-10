@@ -3,6 +3,7 @@ package nodegroup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -304,36 +305,76 @@ func TestSyncCnGroup(t *testing.T) {
 	require.NoError(t, c.Client.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: "sr"}, src))
 	src.Spec.StarRocksCnSpec.Image = "starrocks/cn-ubuntu:4.1.9"
 	require.NoError(t, c.Client.Update(context.Background(), src))
-	require.NoError(t, c.Client.Create(context.Background(), feSts("starrocks/fe-ubuntu:4.1.8", 3)))
+	require.NoError(t, c.Client.Create(context.Background(), clusterSts("fe", "starrocks/fe-ubuntu:4.1.8", 3, 3, 3)))
+	require.NoError(t, c.Client.Create(context.Background(), clusterSts("cn", "starrocks/cn-ubuntu:4.1.9", 1, 1, 1)))
 	_, err = c.Sync(context.Background(), g)
 	require.NoError(t, err)
 	require.Equal(t, "starrocks/cn-ubuntu:4.1.9", getSts(t, c, "spot-cn").Spec.Template.Spec.Containers[0].Image)
 }
 
-// feSts is the FE StatefulSet of the cluster, running image on every pod.
-func feSts(image string, updated int32) *appsv1.StatefulSet {
+// clusterSts is the StatefulSet of a component of the cluster "sr": fe, be or cn.
+func clusterSts(component, image string, replicas, updated, ready int32) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "sr-fe", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "sr-" + component, Namespace: namespace},
 		Spec: appsv1.StatefulSetSpec{
-			Replicas: pointer.Int32(3),
-			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Image: image}}}},
+			Replicas: pointer.Int32(replicas),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: component, Image: image}}}},
 		},
-		Status: appsv1.StatefulSetStatus{
-			Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: updated, CurrentRevision: "a", UpdateRevision: "a",
-		},
+		Status: appsv1.StatefulSetStatus{Replicas: replicas, ReadyReplicas: ready, UpdatedReplicas: updated},
 	}
 }
 
-func TestUpgradeWaitsForTheFE(t *testing.T) {
-	const oldCN, newCN = "starrocks/cn-ubuntu:4.1.8", "starrocks/cn-ubuntu:4.1.9"
+const (
+	oldFE, newFE = "starrocks/fe-ubuntu:4.1.8", "starrocks/fe-ubuntu:4.1.9"
+	oldCN, newCN = "starrocks/cn-ubuntu:4.1.8", "starrocks/cn-ubuntu:4.1.9"
+)
+
+// upgradeCluster moves the cluster "sr" to the new images, as a user does.
+func upgradeCluster(t *testing.T, c *Controller) {
+	t.Helper()
+	src := &srapi.StarRocksCluster{}
+	require.NoError(t, c.Client.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: "sr"}, src))
+	src.Spec.StarRocksFeSpec.Image = newFE
+	src.Spec.StarRocksCnSpec.Image = newCN
+	require.NoError(t, c.Client.Update(context.Background(), src))
+}
+
+func TestUpgradeWaitsForTheCluster(t *testing.T) {
 	tests := []struct {
-		name      string
-		feSts     *appsv1.StatefulSet
-		wantImage string
+		name        string
+		clusterSts  []*appsv1.StatefulSet
+		waitsFor    string // what the message names; "" when the group upgrades
+		wantRequeue bool
 	}{
-		{name: "the FE statefulset still describes the old image", feSts: feSts("starrocks/fe-ubuntu:4.1.8", 3), wantImage: oldCN},
-		{name: "the FE is rolling out the new image", feSts: feSts("starrocks/fe-ubuntu:4.1.9", 1), wantImage: oldCN},
-		{name: "the FE runs the new image", feSts: feSts("starrocks/fe-ubuntu:4.1.9", 3), wantImage: newCN},
+		{
+			name:       "the FE statefulset still describes the old image",
+			clusterSts: []*appsv1.StatefulSet{clusterSts("fe", oldFE, 3, 3, 3), clusterSts("cn", oldCN, 1, 1, 1)},
+			waitsFor:   "the FE of cluster sr has not started",
+		},
+		{
+			name:       "the FE is rolling out the new image",
+			clusterSts: []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 1, 3), clusterSts("cn", oldCN, 1, 1, 1)},
+			waitsFor:   "the FE of cluster sr is rolling out image " + newFE + ": 1 of 3 pods run it",
+		},
+		{
+			name:       "the FE is done, the CN of the cluster has not started",
+			clusterSts: []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 3, 3), clusterSts("cn", oldCN, 1, 1, 1)},
+			waitsFor:   "the CN of cluster sr has not started",
+		},
+		{
+			name:       "the CN of the cluster runs the new image but is not ready",
+			clusterSts: []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 3, 3), clusterSts("cn", newCN, 1, 1, 0)},
+			waitsFor:   "the CN of cluster sr is rolling out image " + newCN + ": 0 of 1 pods are ready",
+		},
+		{
+			name:       "the CN of the cluster is not deployed",
+			clusterSts: []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 3, 3)},
+			waitsFor:   "the CN of cluster sr is not deployed yet",
+		},
+		{
+			name:       "the cluster runs the new images",
+			clusterSts: []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 3, 3), clusterSts("cn", newCN, 1, 1, 1)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -341,20 +382,144 @@ func TestUpgradeWaitsForTheFE(t *testing.T) {
 			c := newController(&fakeFE{}, append(configMaps(), cluster(), g, feEndpoints())...)
 			_, err := c.Sync(context.Background(), g)
 			require.NoError(t, err)
+			require.Equal(t, oldCN, g.Status.Image)
 
-			src := &srapi.StarRocksCluster{}
-			require.NoError(t, c.Client.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: "sr"}, src))
-			src.Spec.StarRocksFeSpec.Image = "starrocks/fe-ubuntu:4.1.9"
-			src.Spec.StarRocksCnSpec.Image = newCN
-			require.NoError(t, c.Client.Update(context.Background(), src))
-			require.NoError(t, c.Client.Create(context.Background(), tt.feSts))
+			upgradeCluster(t, c)
+			for _, sts := range tt.clusterSts {
+				require.NoError(t, c.Client.Create(context.Background(), sts))
+			}
+			// the spec of the group changes while it waits: that is applied whatever the upgrade does
+			g.Spec.Template.Replicas = pointer.Int32(3)
 
-			_, err = c.Sync(context.Background(), g)
+			requeue, err := c.Sync(context.Background(), g)
 			require.NoError(t, err)
-			require.Equal(t, tt.wantImage, getSts(t, c, "spot-cn").Spec.Template.Spec.Containers[0].Image)
-			require.Equal(t, tt.wantImage == newCN, meta.IsStatusConditionTrue(g.Status.Conditions, srapi.NodeGroupClusterReady))
+			sts := getSts(t, c, "spot-cn")
+			require.Equal(t, int32(3), *sts.Spec.Replicas)
+			upToDate := condition(g, srapi.NodeGroupUpToDate)
+			require.Equal(t, metav1.ConditionFalse, upToDate.Status)
+			require.Equal(t, newCN, g.Status.TargetImage)
+			// the group still serves, so the cluster gate stays open
+			require.True(t, meta.IsStatusConditionTrue(g.Status.Conditions, srapi.NodeGroupClusterReady))
+
+			if tt.waitsFor == "" {
+				require.Equal(t, newCN, sts.Spec.Template.Spec.Containers[0].Image)
+				require.Equal(t, ReasonUpgrading, upToDate.Reason)
+				require.Equal(t, newCN, g.Status.Image)
+				return
+			}
+			require.Equal(t, oldCN, sts.Spec.Template.Spec.Containers[0].Image)
+			require.Equal(t, ReasonWaitingForCluster, upToDate.Reason)
+			require.Contains(t, upToDate.Message, tt.waitsFor)
+			require.Contains(t, upToDate.Message, "the group stays on image "+oldCN)
+			require.Equal(t, oldCN, g.Status.Image)
+			require.Equal(t, RequeueInterval, requeue)
 		})
 	}
+}
+
+// keepStatus is a client that keeps the status of a StatefulSet when its spec is written, as the API server
+// does: the status belongs to the StatefulSet controller. The fake client would overwrite it.
+type keepStatus struct{ client.Client }
+
+func (k keepStatus) write(ctx context.Context, obj client.Object, write func() error) error {
+	sts, ok := obj.(*appsv1.StatefulSet)
+	if !ok {
+		return write()
+	}
+	var before appsv1.StatefulSet
+	found := k.Get(ctx, client.ObjectKeyFromObject(obj), &before) == nil
+	if err := write(); err != nil || !found {
+		return err
+	}
+	sts.Status = before.Status
+	return k.Client.Update(ctx, sts)
+}
+
+func (k keepStatus) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	return k.write(ctx, obj, func() error { return k.Client.Update(ctx, obj, opts...) })
+}
+
+func (k keepStatus) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	return k.write(ctx, obj, func() error { return k.Client.Patch(ctx, obj, patch, opts...) })
+}
+
+func TestUpgradeIsReportedUntilEveryPodRunsTheNewImage(t *testing.T) {
+	g := group("spot", srapi.NodeGroupRoleCN, 2)
+	feClient := &fakeFE{}
+	raw := fake.NewFakeClient(srapi.Scheme, append(configMaps(), cluster(), g, feEndpoints())...)
+	c := New(keepStatus{raw}, fake.GetEventRecorderFor(nil))
+	c.NewFEClient = func(context.Context, client.Client, *srapi.StarRocksCluster, []corev1.EnvVar, map[string]interface{}) FEClient {
+		return feClient
+	}
+	ctx := context.Background()
+	_, err := c.Sync(ctx, g)
+	require.NoError(t, err)
+
+	cnPod := func(ordinal int, image string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("spot-cn-%d", ordinal), Namespace: namespace,
+				Labels: map[string]string{srapi.OwnerReference: "spot-cn", srapi.ComponentLabelKey: "cn"},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "cn", Image: image}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	setStatus := func(updated int32) {
+		sts := getSts(t, c, "spot-cn")
+		sts.Status = appsv1.StatefulSetStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: updated, ObservedGeneration: sts.Generation}
+		require.NoError(t, raw.Update(ctx, sts))
+	}
+	for i := range 2 {
+		require.NoError(t, c.Client.Create(ctx, cnPod(i, oldCN)))
+		feClient.nodes = append(feClient.nodes, Node{Host: fmt.Sprintf("spot-cn-%d.spot-cn-search", i), Alive: true})
+	}
+	setStatus(2)
+	_, err = c.Sync(ctx, g)
+	require.NoError(t, err)
+	require.Equal(t, ReasonUpToDate, condition(g, srapi.NodeGroupUpToDate).Reason)
+	require.Equal(t, srapi.ComponentRunning, g.Status.Phase)
+
+	// the cluster moves on and has not finished: the group waits, and is still running
+	upgradeCluster(t, c)
+	for _, sts := range []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 1, 3), clusterSts("cn", oldCN, 1, 1, 1)} {
+		require.NoError(t, raw.Create(ctx, sts))
+	}
+	_, err = c.Sync(ctx, g)
+	require.NoError(t, err)
+	require.Equal(t, ReasonWaitingForCluster, condition(g, srapi.NodeGroupUpToDate).Reason)
+	require.Equal(t, srapi.ComponentRunning, g.Status.Phase)
+	require.True(t, meta.IsStatusConditionTrue(g.Status.Conditions, srapi.NodeGroupReady))
+
+	// the cluster is done: the group starts, one pod has been replaced
+	for component, image := range map[string]string{"fe": newFE, "cn": newCN} {
+		sts := getSts(t, c, "sr-"+component)
+		sts.Spec.Template.Spec.Containers[0].Image = image
+		sts.Status.UpdatedReplicas, sts.Status.ReadyReplicas = *sts.Spec.Replicas, *sts.Spec.Replicas
+		require.NoError(t, raw.Update(ctx, sts))
+	}
+	_, err = c.Sync(ctx, g)
+	require.NoError(t, err)
+	require.Equal(t, newCN, getSts(t, c, "spot-cn").Spec.Template.Spec.Containers[0].Image)
+	require.NoError(t, c.Client.Delete(ctx, cnPod(1, oldCN)))
+	require.NoError(t, c.Client.Create(ctx, cnPod(1, newCN)))
+	setStatus(1)
+	_, err = c.Sync(ctx, g)
+	require.NoError(t, err)
+	upToDate := condition(g, srapi.NodeGroupUpToDate)
+	require.Equal(t, ReasonUpgrading, upToDate.Reason)
+	require.Equal(t, "1 of 2 pods run image "+newCN, upToDate.Message)
+	require.Equal(t, srapi.ComponentReconciling, g.Status.Phase)
+
+	// every pod runs the new image
+	require.NoError(t, c.Client.Delete(ctx, cnPod(0, oldCN)))
+	require.NoError(t, c.Client.Create(ctx, cnPod(0, newCN)))
+	setStatus(2)
+	_, err = c.Sync(ctx, g)
+	require.NoError(t, err)
+	require.Equal(t, ReasonUpToDate, condition(g, srapi.NodeGroupUpToDate).Reason)
+	require.Equal(t, newCN, g.Status.Image)
+	require.Equal(t, srapi.ComponentRunning, g.Status.Phase)
 }
 
 func TestSyncObserverGroup(t *testing.T) {
@@ -473,7 +638,7 @@ func TestObserveStatus(t *testing.T) {
 			comp, err := resolve(src, g)
 			require.NoError(t, err)
 			setCondition(g, srapi.NodeGroupClusterReady, true, ReasonFeReady, "")
-			require.NoError(t, c.observe(context.Background(), g, src, comp, map[string]interface{}{}))
+			require.NoError(t, c.observe(context.Background(), g, src, comp, map[string]interface{}{}, nil))
 
 			require.Equal(t, tt.wantRegistered, g.Status.RegisteredReplicas)
 			require.Equal(t, tt.wantReason, condition(g, srapi.NodeGroupReady).Reason)
