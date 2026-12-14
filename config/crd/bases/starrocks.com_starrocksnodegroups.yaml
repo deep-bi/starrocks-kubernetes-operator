@@ -40,6 +40,10 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="UpToDate")].reason
       name: upgrade
       type: string
+    - jsonPath: .spec.upgradeWave
+      name: wave
+      priority: 1
+      type: integer
     - jsonPath: .status.image
       name: image
       priority: 1
@@ -4576,6 +4580,16 @@ spec:
                         type: string
                     type: object
                 type: object
+              upgradeWave:
+                description: |-
+                  UpgradeWave orders the upgrade of the node groups of one cluster. After the cluster has rolled out a new
+                  image, the node groups of the lowest wave move to it first; a node group starts only when every node
+                  group of a lower wave runs the new image on all of its pods and all of them are ready. Node groups of
+                  the same wave upgrade together. The default is 0, so node groups that set nothing upgrade together.
+                  The wave orders upgrades only: any other change of a node group is applied right away.
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - role
             - starRocksCluster

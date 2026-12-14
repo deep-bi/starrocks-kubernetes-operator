@@ -3,6 +3,7 @@ package nodegroup
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -23,6 +24,9 @@ const (
 	// ReasonWaitingForCluster: the cluster has a new image and has not finished rolling it out. The group
 	// stays on the image it runs.
 	ReasonWaitingForCluster = "WaitingForCluster"
+	// ReasonWaitingForGroups: the cluster runs the new image, and a node group of an earlier upgrade wave has
+	// not finished rolling it out. The group stays on the image it runs.
+	ReasonWaitingForGroups = "WaitingForGroups"
 	// ReasonUpgrading: the group is replacing its pods with pods that run the new image.
 	ReasonUpgrading = "Upgrading"
 	// ReasonRolling: the group is replacing its pods for a change other than the image.
@@ -44,6 +48,11 @@ const (
 // The cluster going first makes it the canary of its node groups. A node group moves to a new image only
 // after every component of the cluster (FE, BE, CN) runs its new image on all of its pods and all of them
 // are ready. An image that does not start therefore stops at the cluster and never reaches a node group.
+//
+// The node groups of a cluster then upgrade in the order of spec.upgradeWave, the lowest wave first. No node
+// group knows the order as a whole: each one looks at the node groups of the lower waves and starts when all
+// of them run the new image and are ready. Node groups of the same wave upgrade together, which is what all
+// of them do when none sets a wave.
 //
 // While a node group waits it keeps running, on the image it has. Everything else in its spec, its number
 // of replicas included, is still applied.
@@ -120,6 +129,66 @@ func statefulSetRolledOut(sts *appsv1.StatefulSet) (done bool, progress string) 
 	return true, ""
 }
 
+// earlierWavesRolledOut reports whether every node group of the cluster in a lower upgrade wave than group
+// runs the image the cluster asks for on all of its pods, and all of them are ready. When one does not,
+// message names the first of them, by wave and then by name.
+//
+// It reads the StatefulSet of a node group and not its status, for the reason clusterRolledOut does: right
+// after the image of the cluster changed, the status of a node group still describes the old image as up to
+// date. A node group with nothing to upgrade is not waited for: one that is being deleted, one whose image
+// cannot be resolved, and one that has no StatefulSet.
+func (c *Controller) earlierWavesRolledOut(ctx context.Context, cluster *srapi.StarRocksCluster,
+	group *srapi.StarRocksNodeGroup) (done bool, message string, err error) {
+	if group.Spec.UpgradeWave <= 0 {
+		return true, "", nil
+	}
+	var groups srapi.StarRocksNodeGroupList
+	if err = c.Client.List(ctx, &groups, client.InNamespace(group.Namespace)); err != nil {
+		return false, "", err
+	}
+	earlier := groups.Items[:0]
+	for i := range groups.Items {
+		other := &groups.Items[i]
+		if other.Spec.StarRocksCluster == group.Spec.StarRocksCluster && other.Spec.UpgradeWave < group.Spec.UpgradeWave &&
+			other.DeletionTimestamp == nil {
+			earlier = append(earlier, *other)
+		}
+	}
+	sort.Slice(earlier, func(i, j int) bool {
+		if earlier[i].Spec.UpgradeWave != earlier[j].Spec.UpgradeWave {
+			return earlier[i].Spec.UpgradeWave < earlier[j].Spec.UpgradeWave
+		}
+		return earlier[i].Name < earlier[j].Name
+	})
+
+	for i := range earlier {
+		other := &earlier[i]
+		image, imageErr := ResolveImage(cluster, other)
+		if imageErr != nil {
+			continue
+		}
+		var sts appsv1.StatefulSet
+		key := types.NamespacedName{Namespace: other.Namespace, Name: StatefulSetName(other)}
+		if err = c.Client.Get(ctx, key, &sts); apierrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			return false, "", err
+		}
+		if !metav1.IsControlledBy(&sts, other) {
+			continue
+		}
+		if mainImage(sts.Spec.Template.Spec.Containers, emptySpec(other.Spec.Role)) != image {
+			return false, fmt.Sprintf("node group %s of upgrade wave %d has not started to roll out image %s",
+				other.Name, other.Spec.UpgradeWave, image), nil
+		}
+		if ok, progress := statefulSetRolledOut(&sts); !ok {
+			return false, fmt.Sprintf("node group %s of upgrade wave %d is rolling out image %s: %s",
+				other.Name, other.Spec.UpgradeWave, image, progress), nil
+		}
+	}
+	return true, "", nil
+}
+
 // mainImage returns the image of the StarRocks container of a pod: the container named after the component,
 // or the first one.
 func mainImage(containers []corev1.Container, spec srapi.SpecInterface) string {
@@ -156,6 +225,14 @@ type upgradeState struct {
 	target string
 	// waitingFor says why the group stays on running although target differs; "" when it does not wait.
 	waitingFor string
+	// waitingReason is the reason reported while the group waits: ReasonWaitingForCluster or
+	// ReasonWaitingForGroups.
+	waitingReason string
+}
+
+// wait keeps the group on the image it runs.
+func (u *upgradeState) wait(reason, message string) {
+	u.waitingReason, u.waitingFor = reason, message
 }
 
 // started reports whether this reconcile moved the StatefulSet from one image to another.
@@ -164,8 +241,8 @@ func (u *upgradeState) started() bool {
 }
 
 // planUpgrade compares the image the group runs with the image its cluster asks for. When they differ and
-// the cluster has not finished its own rollout, the group is kept on the image it runs: comp is changed to
-// say so, and everything else in it is still applied.
+// the cluster, or a node group of an earlier upgrade wave, has not finished its own rollout, the group is
+// kept on the image it runs: comp is changed to say so, and everything else in it is still applied.
 func (c *Controller) planUpgrade(ctx context.Context, cluster *srapi.StarRocksCluster, group *srapi.StarRocksNodeGroup,
 	comp *component) (*upgradeState, error) {
 	state := &upgradeState{target: comp.image}
@@ -176,12 +253,17 @@ func (c *Controller) planUpgrade(ctx context.Context, cluster *srapi.StarRocksCl
 	if state.running == "" || state.running == state.target {
 		return state, nil
 	}
+	reason := ReasonWaitingForCluster
 	done, message, err := clusterRolledOut(ctx, c.Client, cluster)
+	if err == nil && done {
+		reason = ReasonWaitingForGroups
+		done, message, err = c.earlierWavesRolledOut(ctx, cluster, group)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if !done {
-		state.waitingFor = message
+		state.wait(reason, message)
 		comp.setImage(state.running)
 	}
 	return state, nil
@@ -216,12 +298,12 @@ func (c *Controller) reportUpgrade(group *srapi.StarRocksNodeGroup, state *upgra
 	setCondition(group, srapi.NodeGroupUpToDate, reason == ReasonUpToDate, reason, message)
 
 	switch {
-	case reason == ReasonWaitingForCluster && previous != ReasonWaitingForCluster:
+	case state.waitingFor != "" && previous != reason:
 		c.Recorder.Eventf(group, corev1.EventTypeNormal, EventUpgradeWaiting,
 			"cluster %s moves to image %s; %s", group.Spec.StarRocksCluster, state.target, message)
 	case state.started():
 		c.Recorder.Eventf(group, corev1.EventTypeNormal, EventUpgradeStarted,
-			"cluster %s has finished its rollout: the group moves from image %s to %s",
+			"cluster %s and the earlier upgrade waves have finished their rollout: the group moves from image %s to %s",
 			group.Spec.StarRocksCluster, state.running, state.target)
 	case previous == ReasonUpgrading && (reason == ReasonUpToDate || reason == ReasonRolling):
 		c.Recorder.Eventf(group, corev1.EventTypeNormal, EventUpgradeCompleted, "every pod runs image %s", state.target)
@@ -240,7 +322,7 @@ func upgradeReason(group *srapi.StarRocksNodeGroup, state *upgradeState, pods []
 
 	switch {
 	case state.waitingFor != "":
-		return ReasonWaitingForCluster, fmt.Sprintf("the group stays on image %s: %s", state.running, state.waitingFor)
+		return state.waitingReason, fmt.Sprintf("the group stays on image %s: %s", state.running, state.waitingFor)
 	case onTarget < len(pods) || (state.started() && !rolledOut):
 		return ReasonUpgrading, fmt.Sprintf("%d of %d pods run image %s", onTarget, len(pods), state.target)
 	case group.Status.Replicas == 0 && desired > 0:

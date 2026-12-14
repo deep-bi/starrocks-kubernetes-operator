@@ -232,7 +232,8 @@ func (c *Controller) Sync(ctx context.Context, group *srapi.StarRocksNodeGroup) 
 		return 0, err
 	}
 
-	// The cluster upgrades first. Until it is done the group is synced with the image it runs.
+	// The cluster upgrades first, then the node groups in the order of their upgrade wave. Until it is the
+	// turn of the group, it is synced with the image it runs.
 	upgrade, err := c.planUpgrade(ctx, cluster, group, comp)
 	if err != nil {
 		return 0, err
@@ -240,8 +241,8 @@ func (c *Controller) Sync(ctx context.Context, group *srapi.StarRocksNodeGroup) 
 
 	requeue := time.Duration(0)
 	if upgrade.waitingFor != "" {
-		logger.Info("the node group waits for its cluster before it changes its image",
-			"running", upgrade.running, "target", upgrade.target, "reason", upgrade.waitingFor)
+		logger.Info("the node group waits before it changes its image",
+			"running", upgrade.running, "target", upgrade.target, "reason", upgrade.waitingReason, "message", upgrade.waitingFor)
 		requeue = RequeueInterval
 	}
 	reason, message := clusterGate(ctx, c.Client, cluster, feConfig)
@@ -263,7 +264,7 @@ func (c *Controller) Sync(ctx context.Context, group *srapi.StarRocksNodeGroup) 
 		setCondition(group, srapi.NodeGroupClusterReady, false, reason, message)
 		// nothing was applied, so the image did not move either
 		if upgrade.waitingFor == "" && upgrade.running != "" && upgrade.running != upgrade.target {
-			upgrade.waitingFor = message
+			upgrade.wait(ReasonWaitingForCluster, message)
 		}
 		requeue = RequeueInterval
 	}

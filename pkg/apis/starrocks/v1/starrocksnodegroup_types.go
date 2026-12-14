@@ -53,7 +53,8 @@ const (
 	NodeGroupRegistered = "Registered"
 	// NodeGroupUpToDate is true when every pod of the group runs the image of the cluster and the current
 	// spec. Its reason tells where an upgrade stands: WaitingForCluster while the cluster rolls out its new
-	// image and the group stays on the old one, Upgrading while the group replaces its own pods, UpToDate.
+	// image and the group stays on the old one, WaitingForGroups while node groups of an earlier upgrade wave
+	// roll it out, Upgrading while the group replaces its own pods, UpToDate.
 	NodeGroupUpToDate = "UpToDate"
 	// NodeGroupReady is true when ClusterReady, Available and Registered are true and every pod runs the
 	// current spec. A group that waits for its cluster before an upgrade is still ready: it serves.
@@ -71,6 +72,15 @@ type StarRocksNodeGroupSpec struct {
 	// Role is the role the pods of the node group run: cn or fe-observer.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="role is immutable"
 	Role NodeGroupRole `json:"role"`
+
+	// UpgradeWave orders the upgrade of the node groups of one cluster. After the cluster has rolled out a new
+	// image, the node groups of the lowest wave move to it first; a node group starts only when every node
+	// group of a lower wave runs the new image on all of its pods and all of them are ready. Node groups of
+	// the same wave upgrade together. The default is 0, so node groups that set nothing upgrade together.
+	// The wave orders upgrades only: any other change of a node group is applied right away.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	UpgradeWave int32 `json:"upgradeWave,omitempty"`
 
 	// Template describes the pods of the node group.
 	Template NodeGroupTemplate `json:"template"`
@@ -171,6 +181,7 @@ type StarRocksNodeGroupStatus struct {
 // +kubebuilder:printcolumn:name="registered",type=integer,JSONPath=`.status.registeredReplicas`
 // +kubebuilder:printcolumn:name="phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="upgrade",type=string,JSONPath=`.status.conditions[?(@.type=="UpToDate")].reason`
+// +kubebuilder:printcolumn:name="wave",type=integer,JSONPath=`.spec.upgradeWave`,priority=1
 // +kubebuilder:printcolumn:name="image",type=string,JSONPath=`.status.image`,priority=1
 // +kubebuilder:printcolumn:name="target",type=string,JSONPath=`.status.targetImage`,priority=1
 // +kubebuilder:storageversion

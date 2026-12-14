@@ -40,6 +40,10 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="UpToDate")].reason
       name: upgrade
       type: string
+    - jsonPath: .spec.upgradeWave
+      name: wave
+      priority: 1
+      type: integer
     - jsonPath: .status.image
       name: image
       priority: 1
@@ -2167,6 +2171,10 @@ spec:
                         type: string
                     type: object
                 type: object
+              upgradeWave:
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - role
             - starRocksCluster

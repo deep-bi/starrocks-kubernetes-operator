@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -415,6 +416,85 @@ func TestUpgradeWaitsForTheCluster(t *testing.T) {
 			require.Equal(t, RequeueInterval, requeue)
 		})
 	}
+}
+
+// A node group of a later upgrade wave waits for the node groups of the earlier waves, and only for those of
+// its own cluster.
+func TestUpgradeFollowsTheWaves(t *testing.T) {
+	ctx := context.Background()
+	first := group("first", srapi.NodeGroupRoleCN, 2)
+	second := group("second", srapi.NodeGroupRoleCN, 2)
+	second.Spec.UpgradeWave = 1
+	// a node group of another cluster, and one without a StatefulSet, are not waited for
+	foreign := group("foreign", srapi.NodeGroupRoleCN, 2)
+	foreign.Spec.StarRocksCluster = "other"
+	idle := group("idle", srapi.NodeGroupRoleCN, 2)
+
+	raw := fake.NewFakeClient(srapi.Scheme, append(configMaps(), cluster(), first, second, foreign, idle, feEndpoints())...)
+	c := New(keepStatus{raw}, fake.GetEventRecorderFor(nil))
+	c.NewFEClient = func(context.Context, client.Client, *srapi.StarRocksCluster, []corev1.EnvVar, map[string]interface{}) FEClient {
+		return &fakeFE{}
+	}
+	rollOut := func(name string, updated, ready int32) {
+		sts := getSts(t, c, name)
+		sts.Status = appsv1.StatefulSetStatus{Replicas: 2, ReadyReplicas: ready, UpdatedReplicas: updated, ObservedGeneration: sts.Generation}
+		require.NoError(t, raw.Update(ctx, sts))
+	}
+	image := func(name string) string {
+		return getSts(t, c, name).Spec.Template.Spec.Containers[0].Image
+	}
+	sync := func(g *srapi.StarRocksNodeGroup) time.Duration {
+		requeue, err := c.Sync(ctx, g)
+		require.NoError(t, err)
+		return requeue
+	}
+
+	// a new node group is deployed whatever its wave: the wave orders upgrades only
+	sync(second)
+	require.Equal(t, oldCN, image("second-cn"))
+	sync(first)
+	rollOut("first-cn", 2, 2)
+	rollOut("second-cn", 2, 2)
+
+	// the cluster runs the new images
+	upgradeCluster(t, c)
+	for _, sts := range []*appsv1.StatefulSet{clusterSts("fe", newFE, 3, 3, 3), clusterSts("cn", newCN, 1, 1, 1)} {
+		require.NoError(t, raw.Create(ctx, sts))
+	}
+
+	// the first wave has not started: the second waits, and its spec is still applied
+	second.Spec.Template.Replicas = pointer.Int32(3)
+	require.Equal(t, RequeueInterval, sync(second))
+	require.Equal(t, oldCN, image("second-cn"))
+	require.Equal(t, int32(3), *getSts(t, c, "second-cn").Spec.Replicas)
+	upToDate := condition(second, srapi.NodeGroupUpToDate)
+	require.Equal(t, ReasonWaitingForGroups, upToDate.Reason)
+	require.Contains(t, upToDate.Message, "node group first of upgrade wave 0 has not started to roll out image "+newCN)
+	require.Equal(t, oldCN, second.Status.Image)
+	require.Equal(t, newCN, second.Status.TargetImage)
+
+	// the first wave starts right away, and is rolling
+	sync(first)
+	require.Equal(t, newCN, image("first-cn"))
+	rollOut("first-cn", 1, 2)
+	sync(second)
+	require.Equal(t, oldCN, image("second-cn"))
+	upToDate = condition(second, srapi.NodeGroupUpToDate)
+	require.Equal(t, ReasonWaitingForGroups, upToDate.Reason)
+	require.Contains(t, upToDate.Message, "node group first of upgrade wave 0 is rolling out image "+newCN+": 1 of 2 pods run it")
+
+	// every pod of the first wave runs the new image, one is not ready yet
+	rollOut("first-cn", 2, 1)
+	sync(second)
+	require.Equal(t, oldCN, image("second-cn"))
+	require.Contains(t, condition(second, srapi.NodeGroupUpToDate).Message, "1 of 2 pods are ready")
+
+	// the first wave is done: the second starts
+	rollOut("first-cn", 2, 2)
+	sync(second)
+	require.Equal(t, newCN, image("second-cn"))
+	require.Equal(t, ReasonUpgrading, condition(second, srapi.NodeGroupUpToDate).Reason)
+	require.Equal(t, newCN, second.Status.Image)
 }
 
 // keepStatus is a client that keeps the status of a StatefulSet when its spec is written, as the API server

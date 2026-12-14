@@ -160,7 +160,7 @@ spot      sr        cn            2         2       2            running   UpToD
 ```
 
 `READY` is what Kubernetes sees, `REGISTERED` is what the FE sees. `UPGRADE` tells whether the group runs the image
-of its cluster; `-o wide` adds the image it runs and the image the cluster asks for.
+of its cluster; `-o wide` adds its upgrade wave, the image it runs and the image the cluster asks for.
 
 ```bash
 kubectl -n demo get pods
@@ -299,6 +299,47 @@ kubectl -n demo get events --field-selector involvedObject.kind=StarRocksNodeGro
 The events are `UpgradeWaiting`, `UpgradeStarted` and `UpgradeCompleted`. If the new image does not start on the
 cluster, the groups stay on `WaitingForCluster` and on the old image; set the image of the cluster back and they return
 to `UpToDate` without a restart.
+
+### Upgrade the groups one after another
+
+After the cluster, all groups upgrade together. To give them an order, set `spec.upgradeWave`: the lowest wave goes
+first, and a group starts only when every group of a lower wave runs the new image and is ready. Groups with the same
+number upgrade together. The default is `0`.
+
+Make `readers` wait for `spot`:
+
+```bash
+kubectl -n demo patch nodegroups readers --type=merge -p '{"spec":{"upgradeWave":1}}'
+kubectl -n demo get nodegroups -o wide
+```
+
+`WAVE` shows `1` for `readers`. Changing the wave restarts nothing. Now change the image of the cluster again, here
+back to the first tag:
+
+```bash
+kubectl -n demo patch starrockscluster sr --type=merge -p '{"spec":{
+  "starRocksFeSpec":{"image":"starrocks/fe-ubuntu:4.1-latest"},
+  "starRocksCnSpec":{"image":"starrocks/cn-ubuntu:4.1-latest"}}}'
+```
+
+What you see, in this order:
+
+1. Both groups show `WaitingForCluster` while the cluster rolls.
+2. `spot` turns to `Upgrading`. `readers` turns to `WaitingForGroups` and stays on the old image.
+3. `spot` turns to `UpToDate`. Only then `readers` turns to `Upgrading`, and to `UpToDate` after it.
+
+While `readers` waits, its condition names the group it waits for:
+
+```bash
+kubectl -n demo get nodegroups readers -o jsonpath='{.status.conditions[?(@.type=="UpToDate")].message}{"\n"}'
+```
+
+```
+the group stays on image starrocks/fe-ubuntu:4.1-demo: node group spot of upgrade wave 0 is rolling out image starrocks/cn-ubuntu:4.1-latest: 1 of 2 pods run it
+```
+
+The wave orders upgrades only. Scaling a group, or any other change of its spec, is applied right away. A group of
+a lower wave that never becomes ready keeps the later waves on `WaitingForGroups`.
 
 ## 11. What is refused
 
