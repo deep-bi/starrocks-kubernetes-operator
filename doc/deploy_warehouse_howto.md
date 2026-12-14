@@ -3,7 +3,8 @@
 From StarRocks Operator v1.9.0, StarRocksWarehouse CRD is introduced to manage the warehouse. This document describes
 how to deploy a warehouse.
 
-> Note: Warehouse is an enterprise feature for StarRocks.
+> Note: Warehouse is an enterprise feature for StarRocks. The Deep.BI builds of StarRocks have it as an experimental
+> extension, see [Deep.BI builds of StarRocks](#11-deepbi-builds-of-starrocks).
 
 ## 1. Prerequisites
 
@@ -11,7 +12,35 @@ how to deploy a warehouse.
 2. An installed StarRocks Cluster.
    See [deploy_starrocks_with_operator_howto.md](./deploy_starrocks_with_operator_howto.md)
    or [deploy_starrocks_with_helm_howto.md](./deploy_starrocks_with_helm_howto.md) for more details.
-3. Starrocks enterprise version >= v3.2.0.
+3. Starrocks enterprise version >= v3.2.0, or a Deep.BI build of StarRocks >= 4.1.7-deepbi4 with the warehouse
+   extension turned on.
+
+### 1.1 Deep.BI builds of StarRocks
+
+The [Deep.BI builds of StarRocks](https://github.com/deep-bi/starrocks/releases) have warehouses as an FE extension,
+from `4.1.7-deepbi4`. The extension is experimental; read
+its [README](https://github.com/deep-bi/starrocks/tree/main/extensions/warehouse) for its limits before you use it.
+
+The cluster must run in shared-data mode, and `fe.conf` of every FE must turn the extension on:
+
+```yaml
+# the ConfigMap of the FE of the StarRocksCluster
+fe.conf: |
+  run_mode = shared_data
+  enable_warehouse_extension = true
+  # ... the object storage settings of the cluster
+```
+
+The operator reads this setting from the ConfigMap of the FE. It is how the operator knows the FE takes compute nodes
+into warehouses: this FE does not list the `multi-warehouse` feature the enterprise FE lists. Without the setting the
+warehouse fails with `FE does not support multi-warehouse feature`.
+
+Keep the CN of the StarRocksCluster as well. Its nodes are in `default_warehouse`, which the cluster still uses for
+background work.
+
+Nothing else differs: the same `StarRocksWarehouse` creates the warehouse, registers its pods in it, drops the nodes
+of a scale-in and drops the warehouse when the CR is deleted. This FE refuses to drop a warehouse that still has
+nodes, so on deletion the operator drops the nodes of the warehouse first.
 
 ## 2. Deploy Warehouse
 

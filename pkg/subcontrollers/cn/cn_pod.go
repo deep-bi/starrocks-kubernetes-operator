@@ -33,6 +33,7 @@ import (
 	srobject "github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils/templates/object"
 	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils/templates/pod"
 	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/k8sutils/templates/service"
+	"github.com/StarRocks/starrocks-kubernetes-operator/pkg/subcontrollers/fe"
 )
 
 const (
@@ -71,7 +72,7 @@ func (cc *CnController) buildPodTemplate(ctx context.Context, object srobject.St
 		httpPort := rutils.GetPort(config, rutils.HTTP_PORT)
 		url := fmt.Sprintf("http://%v.%v:%v/api/v2/feature",
 			feExternalServiceName, object.ClusterNamespace, httpPort)
-		if cc.addEnvForWarehouse || cc.addWarehouseEnv(ctx, url) {
+		if cc.addEnvForWarehouse || cc.warehouseExtensionEnabled(ctx, object) || cc.addWarehouseEnv(ctx, url) {
 			envs = append(envs, corev1.EnvVar{
 				Name: "KUBE_STARROCKS_MULTI_WAREHOUSE",
 				// the cn_entrypoint.sh in container will use this env to create a warehouse. Because of '-' character
@@ -120,6 +121,23 @@ func (cc *CnController) buildPodTemplate(ctx context.Context, object srobject.St
 		},
 		Spec: podSpec,
 	}, nil
+}
+
+// warehouseExtensionEnabled reports whether the FE of the cluster runs the warehouse extension of the Deep.BI
+// builds of StarRocks, which fe.conf turns on. Such an FE takes compute nodes into warehouses without listing
+// the multi-warehouse feature, so its fe.conf is read before the FE is asked for its features.
+func (cc *CnController) warehouseExtensionEnabled(ctx context.Context, object srobject.StarRocksObject) bool {
+	logger := logr.FromContextOrDiscard(ctx)
+	feConfig, err := cc.getFeConfig(ctx, object.ClusterNamespace, object.ClusterName)
+	if err != nil {
+		logger.Error(err, "failed to read fe.conf to look for the warehouse extension")
+		return false
+	}
+	if !fe.IsWarehouseExtensionEnabled(feConfig) {
+		return false
+	}
+	logger.Info("fe.conf turns on the warehouse extension", "key", fe.WarehouseExtensionConfigKey)
+	return true
 }
 
 // addWarehouseEnv add env to cn pod if FE support multi-warehouse

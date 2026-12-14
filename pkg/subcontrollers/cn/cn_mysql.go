@@ -3,6 +3,7 @@ package cn
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -245,6 +246,59 @@ func (executor *SQLExecutor) ExecuteDropComputeNode(ctx context.Context, db *sql
 		dropStatement += fmt.Sprintf(" FROM WAREHOUSE %v", cn.WarehouseName)
 	}
 	return executor.ExecuteContext(ctx, db, dropStatement)
+}
+
+// podsOfStatefulSet keeps the compute nodes whose host is a pod of the StatefulSet. A compute node registered
+// by anything else (another StatefulSet, a node added by hand, a node registered by IP) is not one of them.
+func podsOfStatefulSet(computeNodes []ComputeNode, stsName string) []ComputeNode {
+	var pods []ComputeNode
+	for _, computeNode := range computeNodes {
+		podName := strings.Split(computeNode.FQDN, ".")[0]
+		if podName == fmt.Sprintf("%s-%d", stsName, computeNode.index) {
+			pods = append(pods, computeNode)
+		}
+	}
+	return pods
+}
+
+// DropWarehouse drops a warehouse from the FE, for a StarRocksWarehouse that was deleted.
+//
+// An FE can refuse to drop a warehouse that still has compute nodes: the warehouse extension of the Deep.BI
+// builds of StarRocks does, where the enterprise FE drops the nodes along with the warehouse. The nodes that
+// are pods of stsName, the StatefulSet of the warehouse, are deleted with it, so when the FE refuses they are
+// dropped from the FE first and the warehouse is dropped again. A node that anything else registered in the
+// warehouse is left alone; the FE then keeps the warehouse, and the error says so.
+func (executor *SQLExecutor) DropWarehouse(ctx context.Context, db *sql.DB, warehouseName, stsName string) error {
+	logger := logr.FromContextOrDiscard(ctx)
+	if db == nil {
+		var err error
+		if db, err = sql.Open("mysql", executor.dsn()); err != nil {
+			return err
+		}
+		defer db.Close()
+	}
+
+	refused := executor.ExecuteDropWarehouse(ctx, db, warehouseName)
+	if refused == nil {
+		return nil
+	}
+	result, err := executor.QueryShowComputeNodes(ctx, db)
+	if err != nil {
+		return errors.Join(refused, err)
+	}
+	nodes := podsOfStatefulSet(result.ComputeNodesByWarehouse[object.GetWarehouseNameInFE(warehouseName)], stsName)
+	if len(nodes) == 0 {
+		return refused
+	}
+	logger.Info("the FE did not drop the warehouse, drop its compute nodes first and try again",
+		"warehouse", warehouseName, "computeNodes", len(nodes), "error", refused.Error())
+	for _, node := range nodes {
+		if err = executor.ExecuteDropComputeNode(ctx, db, node); err != nil {
+			return fmt.Errorf("drop compute node %s of warehouse %s: %w", node.FQDN, warehouseName, err)
+		}
+		logger.Info("drop compute node success", "computeNode", node)
+	}
+	return executor.ExecuteDropWarehouse(ctx, db, warehouseName)
 }
 
 // ExecuteDropWarehouse executes the SQL statement to drop a warehouse.

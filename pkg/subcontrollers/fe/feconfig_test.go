@@ -45,3 +45,25 @@ func TestIsRunInSharedDataMode(t *testing.T) {
 		})
 	}
 }
+
+func TestIsWarehouseExtensionEnabled(t *testing.T) {
+	tests := []struct {
+		name   string
+		config map[string]interface{}
+		want   bool
+	}{
+		{name: "on", config: map[string]interface{}{"enable_warehouse_extension": "true"}, want: true},
+		{name: "on, written in upper case with spaces", config: map[string]interface{}{"enable_warehouse_extension": " TRUE "}, want: true},
+		{name: "on, as a boolean", config: map[string]interface{}{"enable_warehouse_extension": true}, want: true},
+		{name: "off", config: map[string]interface{}{"enable_warehouse_extension": "false"}},
+		{name: "not set", config: map[string]interface{}{"run_mode": "shared_data"}},
+		{name: "no config"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsWarehouseExtensionEnabled(tt.config); got != tt.want {
+				t.Errorf("IsWarehouseExtensionEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

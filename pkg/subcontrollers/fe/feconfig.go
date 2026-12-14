@@ -2,6 +2,7 @@ package fe
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,6 +19,19 @@ func GetFEConfig(ctx context.Context, client client.Client,
 	return k8sutils.GetConfig(ctx, client, feSpec.ConfigMapInfo,
 		feSpec.ConfigMaps, pod.GetConfigDir(feSpec), "fe.conf",
 		namespace)
+}
+
+// WarehouseExtensionConfigKey is the fe.conf setting that turns on the warehouse extension of the Deep.BI
+// builds of StarRocks: https://github.com/deep-bi/starrocks/tree/main/extensions/warehouse
+const WarehouseExtensionConfigKey = "enable_warehouse_extension"
+
+// IsWarehouseExtensionEnabled reports whether fe.conf turns on the warehouse extension of the Deep.BI builds
+// of StarRocks. An FE that runs it creates warehouses and takes compute nodes into them, as the enterprise FE
+// does, but it does not list the multi-warehouse feature in /api/v2/feature. The setting is static, so fe.conf
+// is where it is set.
+func IsWarehouseExtensionEnabled(config map[string]interface{}) bool {
+	val, ok := config[WarehouseExtensionConfigKey]
+	return ok && strings.EqualFold(strings.TrimSpace(fmt.Sprint(val)), "true")
 }
 
 func IsRunInSharedDataMode(config map[string]interface{}) bool {
