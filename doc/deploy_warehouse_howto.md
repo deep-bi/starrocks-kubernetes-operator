@@ -35,12 +35,17 @@ The operator reads this setting from the ConfigMap of the FE. It is how the oper
 into warehouses: this FE does not list the `multi-warehouse` feature the enterprise FE lists. Without the setting the
 warehouse fails with `FE does not support multi-warehouse feature`.
 
+The FE reads this setting only when it starts. If you add it to a cluster that is already running, restart the FE pods.
+Until then the FE refuses `CREATE WAREHOUSE` and the pods of the warehouse keep restarting.
+
 Keep the CN of the StarRocksCluster as well. Its nodes are in `default_warehouse`, which the cluster still uses for
 background work.
 
 Nothing else differs: the same `StarRocksWarehouse` creates the warehouse, registers its pods in it, drops the nodes
 of a scale-in and drops the warehouse when the CR is deleted. This FE refuses to drop a warehouse that still has
-nodes, so on deletion the operator drops the nodes of the warehouse first.
+nodes, so on deletion the operator drops the nodes of the warehouse first. To keep the warehouse and its nodes in the
+FE when the CR is deleted, set the `starrocks.com/skip-fe-cleanup` annotation described
+in [4.1](#41-delete-the-cr-but-keep-the-warehouse-in-the-cluster).
 
 ## 2. Deploy Warehouse
 
