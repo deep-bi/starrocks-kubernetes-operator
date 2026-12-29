@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -71,7 +70,8 @@ var ErrSpecIsMissing = errors.New("spec.template or spec.starRocksCluster is mis
 var ErrStarRocksClusterIsMissing = errors.New("custom resource StarRocksCluster is missing")
 var ErrFeIsNotReady = errors.New("component fe is not ready")
 var ErrShouldRunInSharedDataMode = errors.New("StarRocks Cluster should run in shared_data mode")
-var ErrFailedToGetFeFeatureList = errors.New("failed to invoke FE /api/v2/feature or FE does not support multi-warehouse feature")
+var ErrFailedToGetFeFeatureList = errors.New("failed to invoke FE /api/v2/feature or FE does not support multi-warehouse feature" +
+	"; a Deep.BI build of StarRocks needs enable_warehouse_extension = true in fe.conf")
 
 func (cc *CnController) SyncWarehouse(ctx context.Context, warehouse *srapi.StarRocksWarehouse) error {
 	logger := logr.FromContextOrDiscard(ctx).WithName(cc.GetControllerName()).WithValues(log.ActionKey, log.ActionSyncWarehouse)
@@ -382,7 +382,7 @@ func (cc *CnController) ClearWarehouse(ctx context.Context, namespace string, wa
 		logger.Error(err, "new SQL executor failed")
 		return err
 	}
-	err = executor.ExecuteDropWarehouse(ctx, nil, warehouseName)
+	err = executor.DropWarehouse(ctx, nil, warehouseName, cnSTSName)
 	if err != nil {
 		logger.Error(err, "drop warehouse failed", "warehouse", warehouseName)
 		// we do not return error here, because we want to delete the statefulset anyway.
@@ -673,13 +673,8 @@ func computeNodesForDrop(object object.StarRocksObject, result *ShowComputeNodes
 		computeNodes = result.ComputeNodesByWarehouse[""]
 	}
 
-	stsName := object.GetCNStatefulSetName()
 	var stale []ComputeNode
-	for _, computeNode := range computeNodes {
-		podName := strings.Split(computeNode.FQDN, ".")[0]
-		if podName != fmt.Sprintf("%s-%d", stsName, computeNode.index) {
-			continue
-		}
+	for _, computeNode := range podsOfStatefulSet(computeNodes, object.GetCNStatefulSetName()) {
 		if computeNode.index >= int(expectReplicas) {
 			stale = append(stale, computeNode)
 		}
