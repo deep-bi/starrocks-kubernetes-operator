@@ -30,6 +30,7 @@ The table lists what this fork adds on top of upstream `v1.11.8`. "Since" is the
 | **Cross-namespace warehouse**: a `StarRocksWarehouse` can live in a different namespace from its `StarRocksCluster`. | `spec.starRocksClusterNamespace` on the warehouse | deepbi.2 | [#759](https://github.com/StarRocks/starrocks-kubernetes-operator/pull/759) |
 | **Warehouses on the Deep.BI builds of StarRocks**: a `StarRocksWarehouse` works with the warehouse extension of [Deep.BI StarRocks](https://github.com/deep-bi/starrocks/releases) `4.1.7-deepbi4` and later. Upstream requires the enterprise FE. [Doc](./doc/deploy_warehouse_howto.md#11-deepbi-builds-of-starrocks) | `enable_warehouse_extension = true` in `fe.conf` | deepbi.5 | none |
 | **Priority class**: `priorityClassName` for FE, BE, CN, FE Proxy and warehouse pods, in the CRDs and the Helm charts. | `priorityClassName` on each component spec | deepbi.3 | [#647](https://github.com/StarRocks/starrocks-kubernetes-operator/pull/647) |
+| **Node groups**: a `StarRocksNodeGroup` is a named set of CN or FE observer pods of a cluster that is placed, sized and scaled on its own, with its own `scale` subresource for HPA and KEDA. Its image tag always follows the cluster. See the [node groups demo](./doc/demo_starrocks_nodegroups.md). | `StarRocksNodeGroup` CRD | unreleased | none |
 
 Fixes not in upstream:
 
